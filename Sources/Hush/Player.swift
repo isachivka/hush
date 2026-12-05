@@ -123,7 +123,9 @@ final class Player: ObservableObject {
         pending.withUnsafeBytes { raw in
             ring.write(bigEndian: raw.bindMemory(to: Int16.self).baseAddress!, frames: frames)
         }
-        pending.removeFirst(frames * 4)
+        // a fresh Data for the 0–3 leftover bytes: removeFirst only moves the start, so the
+        // storage behind `pending` grew with every byte of the stream (40 GB in 10 days)
+        pending = Data(pending.dropFirst(frames * 4))
     }
 
     func reset() { ring.clear() }
