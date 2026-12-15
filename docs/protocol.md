@@ -42,5 +42,9 @@ back); not needed.
   with `a Key is not correct.` or `Device count is already MAX.` (the subscribe reply then carries
   a `streamOutKey`). Connecting to `<tv>:9000`, reading and hanging up makes the TV drop it; the
   next start works.
+- The soundshare service itself can hang: registration and other services (`audio/getVolume`)
+  still answer, but `getStreamOutStatus` and `startStreamOut` get no reply at all. Turning the TV
+  off with the remote keeps it hung (quick-start standby); only a full TV reboot helps. A rebooted
+  TV doesn't close the old TCP connections, so the client needs keepalive to notice.
 - One client streams at a time: starting from the Mac stops ThinQ's stream and the other way round.
 - Tested on an OLED65C1RLA (webOS 6, 2021).

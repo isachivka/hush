@@ -109,7 +109,7 @@ final class SoundShare {
         let tls = NWProtocolTLS.Options()
         // the TV's certificate is self-signed
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, _, ok in ok(true) }, q)
-        let params = NWParameters(tls: tls)
+        let params = NWParameters(tls: tls, tcp: Self.keepalive())
         let wsOptions = NWProtocolWebSocket.Options()
         wsOptions.autoReplyPing = true
         params.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
@@ -212,8 +212,26 @@ final class SoundShare {
         q.asyncAfter(deadline: .now() + 2) { c.cancel() }
     }
 
+    /// TCP keepalive: a TV that was rebooted or dropped off Wi-Fi never closes the connection,
+    /// and without probes Hush would wait on it forever.
+    private static func keepalive() -> NWProtocolTCP.Options {
+        let tcp = NWProtocolTCP.Options()
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 5
+        tcp.keepaliveInterval = 2
+        tcp.keepaliveCount = 3
+        return tcp
+    }
+
     private func startStream(_ c: NWConnection, _ key: String) {
         state = .starting
+        // the TV's soundshare service can hang (only a TV reboot helps): it then answers nothing
+        let gen = generation
+        q.asyncAfter(deadline: .now() + 10) {
+            guard self.generation == gen, self.state == .starting else { return }
+            log.notice("tv did not answer the start")
+            self.retry(.refused("Sound sharing on the TV is not responding: restart the TV"), after: 5)
+        }
         var addr = "0.0.0.0"
         if case let .hostPort(h, _)? = c.currentPath?.localEndpoint {
             addr = "\(h)".components(separatedBy: "%")[0]
@@ -235,8 +253,9 @@ final class SoundShare {
 
     private func openAudio() {
         let gen = generation
-        let params = NWParameters.tcp
-        (params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options)?.noDelay = true
+        let tcp = Self.keepalive()
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
         params.serviceClass = .interactiveVoice
         let a = NWConnection(host: NWEndpoint.Host(host), port: 9000, using: params)
         audio = a
