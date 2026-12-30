@@ -26,6 +26,7 @@ final class SoundShare {
     private var key: String?
     private let deviceName: String
     private let q = DispatchQueue(label: "hush.tv", qos: .userInteractive)
+    private var probe: NWConnection?
     private var ws: NWConnection?
     private var audio: NWConnection?
     private var running = false
@@ -49,7 +50,8 @@ final class SoundShare {
         q.async {
             guard !self.running else { return }
             self.running = true
-            self.connect()
+            self.state = .connecting
+            self.waitForTV()
         }
     }
 
@@ -78,6 +80,7 @@ final class SoundShare {
     // ── control channel ──
 
     private func teardown() {
+        probe?.cancel(); probe = nil
         ws?.cancel(); ws = nil
         audio?.cancel(); audio = nil
         state = .off
@@ -86,11 +89,12 @@ final class SoundShare {
     private func retry(_ failure: State, after: Double = 3) {
         guard running else { return }
         generation += 1
+        probe?.cancel(); probe = nil
         audio?.cancel(); audio = nil
         ws?.cancel(); ws = nil
         state = failure
         let gen = generation
-        q.asyncAfter(deadline: .now() + after) { if self.running && self.generation == gen { self.connect() } }
+        q.asyncAfter(deadline: .now() + after) { if self.running && self.generation == gen { self.waitForTV() } }
     }
 
     /// Pairing was declined or cancelled on the TV: don't keep asking.
@@ -101,6 +105,30 @@ final class SoundShare {
         audio?.cancel(); audio = nil
         state = failure
     }
+
+    /// Connects once the TV answers on its port. A bare TCP connect, not a ping: the TV can be on
+    /// the network before it is ready for Hush.
+    private func waitForTV() {
+        generation += 1
+        let gen = generation
+        let c = NWConnection(host: NWEndpoint.Host(host), port: 3001, using: .tcp)
+        probe = c
+        c.stateUpdateHandler = { [weak self] st in
+            guard let self, self.generation == gen else { return }
+            switch st {
+            case .ready:
+                self.probe?.cancel(); self.probe = nil
+                self.connect()
+            case .failed, .waiting: self.retry(Self.offline)
+            default: break
+            }
+        }
+        c.start(queue: q)
+        // a switched-off TV answers nothing, and the system would wait 75 s for it
+        q.asyncAfter(deadline: .now() + 2) { if self.generation == gen { self.retry(Self.offline) } }
+    }
+
+    private static let offline = State.unreachable("TV is off or unreachable")
 
     private func connect() {
         generation += 1
@@ -121,11 +149,15 @@ final class SoundShare {
             case .ready:
                 self.register(c)
                 self.receive(c, gen)
-            case .failed, .waiting: self.retry(.unreachable("TV is off or unreachable"))
+            case .failed, .waiting: self.retry(Self.offline)
             default: break
             }
         }
         c.start(queue: q)
+        // the port can be open while the TV is still booting and answers nothing
+        q.asyncAfter(deadline: .now() + 10) {
+            if self.generation == gen, c.state != .ready { self.retry(Self.offline) }
+        }
     }
 
     private func register(_ c: NWConnection) {
