@@ -17,6 +17,8 @@ final class Model: ObservableObject {
 
     @Published var state = SoundShare.State.off
     @Published private(set) var paired: [PairedTV] = Model.load()
+    /// The Notch Limits panel shows Hush, so the menu bar icon is not needed.
+    @Published private(set) var inNotch = false
     @Published var selectedID: String? = UserDefaults.standard.string(forKey: "selectedTV") {
         didSet { UserDefaults.standard.set(selectedID, forKey: "selectedTV"); if !batching { restart() } }
     }
@@ -47,6 +49,78 @@ final class Model: ObservableObject {
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil,
                                                queue: nil) { [weak self] _ in self?.session?.stop(wait: true) }
         restart()
+        DispatchQueue.main.async { [weak self] in self?.startNotchCard() }
+    }
+
+    private var notch: NotchCard?
+    private var window: NSWindow?
+
+    @MainActor func startNotchCard() {
+        guard notch == nil else { return }
+        let card = NotchCard(
+            card: { [unowned self] in self.notchCard },
+            onAction: { [unowned self] in self.notchAction($0, $1) },
+            onEmbedded: { [unowned self] in self.inNotch = $0 })
+        notch = card
+        objectWillChange.merge(with: player.objectWillChange)
+            .sink { MainActor.assumeIsolated { card.update() } }
+            .store(in: &bag)
+    }
+
+    private var notchCard: [String: Any] {
+        var items: [[String: Any]] = []
+        var more: [[String: Any]] = []
+        if paired.isEmpty {
+            items.append(["type": "button", "id": "pair", "label": "Pair a TV…", "primary": true])
+        } else {
+            let volume = "\(Int(player.volume * 100))%", buffer = "\(Int(player.targetMs)) ms"
+            items = [
+                ["type": "toggle", "id": "enabled", "label": "Play the TV's sound on this Mac", "on": enabled],
+                ["type": "slider", "id": "volume", "label": "Volume", "text": volume,
+                 "value": player.volume, "min": 0, "max": 2, "dim": !live],
+                ["type": "slider", "id": "buffer", "label": "Buffer", "text": buffer,
+                 "value": player.targetMs, "min": 10, "max": 200, "step": 5, "dim": !live],
+            ]
+            if paired.count > 1 {
+                more = paired.map { ["type": "toggle", "id": "tv:\($0.id)", "label": $0.name, "on": $0.id == selected?.id] }
+                more.append(["type": "divider"])
+            }
+            more += [
+                ["type": "text", "label": "→ \(player.device) · output \(player.outputLatencyMs) ms · underruns \(player.underruns)"],
+                ["type": "divider"],
+                ["type": "button", "id": "pair", "label": "Pair a TV…"],
+            ]
+            if let tv = selected { more.append(["type": "button", "id": "forget", "label": "Forget \(tv.name)"]) }
+        }
+        more.append(["type": "button", "id": "quit", "label": "Quit Hush"])
+        items.append(["type": "menu", "items": more])
+        return ["id": "hush", "title": "Hush", "icon": "headphones", "status": status,
+                "tone": live ? "ok" : (enabled && selected != nil ? "warn" : "idle"), "items": items]
+    }
+
+    @MainActor private func notchAction(_ item: String, _ value: Any?) {
+        switch item {
+        case "enabled": if let on = value as? Bool { enabled = on }
+        case "volume": if let v = value as? Double { player.volume = v }
+        case "buffer": if let v = value as? Double { player.targetMs = v }
+        case "pair": showWindow()
+        case "forget": if let tv = selected { forget(tv.id) }
+        case "quit": NSApp.terminate(nil)
+        default: if item.hasPrefix("tv:") { selectedID = String(item.dropFirst(3)) }
+        }
+    }
+
+    /// Pairing needs a text field, and the notch panel takes no keyboard input.
+    @MainActor private func showWindow() {
+        let window = self.window ?? NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: true)
+        self.window = window
+        window.title = "Hush"
+        window.isReleasedWhenClosed = false
+        window.contentViewController = NSHostingController(
+            rootView: Panel(m: self, pairing: true).fixedSize(horizontal: false, vertical: true))
+        window.center()
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
     }
 
     private var bag = Set<AnyCancellable>()
@@ -128,11 +202,12 @@ struct Panel: View {
     @ObservedObject var m: Model
     @ObservedObject var p: Player
     @ObservedObject var d: Discovery
-    @State private var pairing = false
+    @State private var pairing: Bool
     @State private var address = ""
 
-    init(m: Model) {
+    init(m: Model, pairing: Bool = false) {
         self.m = m
+        _pairing = State(initialValue: pairing)
         p = m.player
         d = m.discovery
     }
@@ -228,7 +303,8 @@ struct HushApp: App {
     @StateObject private var m = Model()
 
     var body: some Scene {
-        MenuBarExtra {
+        // The system writes to this binding too; the notch alone decides.
+        MenuBarExtra(isInserted: Binding(get: { !m.inNotch }, set: { _ in })) {
             Panel(m: m)
         } label: {
             Image(systemName: m.live ? "headphones.circle.fill" : "headphones.circle")
